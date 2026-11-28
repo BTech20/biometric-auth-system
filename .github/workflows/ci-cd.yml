@@ -26,13 +26,11 @@ permissions:
 jobs:
   backend-test:
     runs-on: ubuntu-latest
+    # Python 3.9 is no longer offered by setup-python on current Ubuntu runners, so the tests run
+    # inside the same base image as backend/Dockerfile.
+    container: python:3.9-slim
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"   # same as backend/Dockerfile
-          cache: pip
-          cache-dependency-path: backend/requirements*.txt
       - name: Install (CPU torch, same versions as the image)
         run: |
           pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
