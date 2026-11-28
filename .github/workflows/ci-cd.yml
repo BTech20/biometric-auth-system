@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install (CPU torch, same versions as the image)
         run: |
-          pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install torch==2.1.0+cpu torchvision==0.16.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
           pip install -r backend/requirements-dev.txt
       - name: API tests
         working-directory: backend

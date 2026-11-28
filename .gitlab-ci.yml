@@ -34,7 +34,7 @@ backend-test:
     PRETRAINED_BACKBONES: "0"
   script:
     - apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0 >/dev/null
-    - pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
+    - pip install torch==2.1.0+cpu torchvision==0.16.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
     - pip install -r backend/requirements-dev.txt
     - cd backend && python -m pytest -q tests
 

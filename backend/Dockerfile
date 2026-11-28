@@ -14,8 +14,10 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 
 # Install Python dependencies. torch/torchvision come from the CPU-only index first
-# (Railway has no GPU; the default CUDA wheels add ~2 GB to the image).
-RUN pip install --no-cache-dir torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu \
+# (Railway has no GPU; the default CUDA wheels add ~2 GB to the image). The +cpu pin with
+# --extra-index-url keeps the other dependencies on PyPI (the old pip in this image cannot
+# install them from the PyTorch index).
+RUN pip install --no-cache-dir torch==2.1.0+cpu torchvision==0.16.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu \
  && pip install --no-cache-dir -r requirements.txt
 
 # Copy source code
