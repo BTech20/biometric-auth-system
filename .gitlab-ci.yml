@@ -1,0 +1,101 @@
+# GitLab CI/CD for the biometric authentication system (same checks as .github/workflows/ci-cd.yml).
+#
+# Every push and merge request: backend API tests, training-code tests, frontend build, Docker builds.
+# Deploy to Railway: only on the default branch (main), only after every check passes.
+#
+# Railway's automatic deploys only work with GitHub, so from GitLab the deploy uses the Railway CLI.
+# Set these in GitLab > Settings > CI/CD > Variables (never commit them):
+#   RAILWAY_TOKEN             Railway *project* token (Railway > project > Settings > Tokens). Masked + Protected.
+#   RAILWAY_BACKEND_SERVICE   backend service name as shown in Railway
+#   RAILWAY_FRONTEND_SERVICE  frontend service name as shown in Railway (optional)
+#   BACKEND_HEALTH_URL        e.g. https://<backend>.up.railway.app/api/health (optional)
+# If the Railway services are still connected to the GitHub repo, disconnect them (service > Settings > Source)
+# so GitLab is the only thing that deploys.
+
+stages: [test, build, deploy]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+backend-test:
+  stage: test
+  image: python:3.9-slim            # same as backend/Dockerfile
+  cache:
+    key: pip-backend
+    paths: [.cache/pip]
+  variables:
+    PRETRAINED_BACKBONES: "0"
+  script:
+    - apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0 >/dev/null
+    - pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
+    - pip install -r backend/requirements-dev.txt
+    - cd backend && python -m pytest -q tests
+
+training-test:
+  stage: test
+  image: python:3.11-slim
+  cache:
+    key: pip-training
+    paths: [.cache/pip]
+  script:
+    - pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+    - pip install -r training/requirements.txt pytest
+    - cd training && python -m pytest -q tests
+
+frontend-build:
+  stage: test
+  image: node:18                    # same as frontend/Dockerfile
+  cache:
+    key: npm-frontend
+    paths: [frontend/node_modules]
+  variables:
+    CI: "false"                     # react-scripts would otherwise fail the build on lint warnings
+  script:
+    - cd frontend
+    - npm install --no-audit --no-fund
+    - npm run build
+
+.docker-build:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker build -t "biometric-$SERVICE:$CI_COMMIT_SHORT_SHA" -f "$SERVICE/Dockerfile" "$SERVICE"
+
+docker-backend:
+  extends: .docker-build
+  variables:
+    SERVICE: backend
+
+docker-frontend:
+  extends: .docker-build
+  variables:
+    SERVICE: frontend
+
+deploy-railway:
+  stage: deploy
+  image: node:18
+  environment:
+    name: production
+  resource_group: production        # never two deploys at once
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $RAILWAY_TOKEN && $RAILWAY_BACKEND_SERVICE
+  script:
+    - npm install -g @railway/cli@5
+    - railway up backend --path-as-root --service "$RAILWAY_BACKEND_SERVICE" --ci -m "$CI_COMMIT_SHORT_SHA"
+    - if [ -n "$RAILWAY_FRONTEND_SERVICE" ]; then railway up frontend --path-as-root --service "$RAILWAY_FRONTEND_SERVICE" --ci -m "$CI_COMMIT_SHORT_SHA"; fi
+    - |
+      if [ -n "$BACKEND_HEALTH_URL" ]; then
+        for i in $(seq 1 30); do body=$(curl -fsS "$BACKEND_HEALTH_URL") && break; sleep 10; done
+        echo "$body"
+        echo "$body" | grep -q '"model_loaded": *true' || echo "WARNING: backend is serving UNTRAINED weights (set MODEL_URL / MODEL_SHA256 on Railway)"
+      fi

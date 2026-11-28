@@ -65,6 +65,14 @@ Settings ▸ Secrets and variables ▸ Actions add the secret `RAILWAY_TOKEN`, a
 `BACKEND_HEALTH_URL` (e.g. `https://<backend>.up.railway.app/api/health`). Turn off Railway's own auto-deploy so each
 commit is not deployed twice. Never paste tokens into chat or commit them.
 
+### GitLab
+
+`.gitlab-ci.yml` runs the same checks on GitLab. Railway's automatic deploys only connect to GitHub, so from GitLab the
+deploy job uses the Railway CLI. Add these under GitLab ▸ Settings ▸ CI/CD ▸ Variables: `RAILWAY_TOKEN` (a Railway
+project token, Masked and Protected), `RAILWAY_BACKEND_SERVICE`, optionally `RAILWAY_FRONTEND_SERVICE` and
+`BACKEND_HEALTH_URL`. The deploy job runs only on `main` once every check has passed. If the Railway services are still
+connected to the GitHub repository, disconnect them so that only GitLab deploys.
+
 ## 4. Serving the trained model
 
 `backend/App.py` previously built the network with ImageNet backbones and a **randomly initialised** fusion and hash
