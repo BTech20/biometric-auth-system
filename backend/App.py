@@ -18,16 +18,15 @@ import jwt
 app = Flask(__name__)
 CORS(app, resources={r'/*': {'origins': '*', 'methods': ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'], 'allow_headers': ['Content-Type', 'Authorization']}})
 
-app.config['SECRET_KEY'] = 'your-secret-key-change-in-production'
+# Set SECRET_KEY in the Railway service variables. Changing it signs everyone out.
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or 'dev-only-insecure-key'
+if not os.environ.get('SECRET_KEY'):
+    print(' WARNING: SECRET_KEY is not set; using an insecure development key')
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///biometric_auth.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 db = SQLAlchemy(app)
 
-# Auto-create database tables on startup
-with app.app_context():
-    db.create_all()
-    print(' Database tables initialized')
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 # Database Models
@@ -55,6 +54,12 @@ class AuthenticationLog(db.Model):
     hamming_distance = db.Column(db.Float)
     auth_method = db.Column(db.String(50))
 
+# Auto-create database tables on startup (must run after the models above are defined,
+# otherwise create_all() sees no tables and a fresh database is left empty).
+with app.app_context():
+    db.create_all()
+    print(' Database tables initialized')
+
 # Neural Network Models
 class MarginCosineHead(nn.Module):
     def __init__(self, feature_dim, num_classes, scale=30.0, margin=0.35):
@@ -75,12 +80,12 @@ class MarginCosineHead(nn.Module):
         return logits * self.scale
 
 class MultimodalHashNet(nn.Module):
-    def __init__(self, num_classes=1000, hash_bits=128):
+    def __init__(self, num_classes=1000, hash_bits=128, pretrained=True):
         super().__init__()
-        self.face_model = resnet50(weights="IMAGENET1K_V2")
+        self.face_model = resnet50(weights="IMAGENET1K_V2" if pretrained else None)
         self.face_model.fc = nn.Identity()
         
-        self.fp_model = resnet18(weights="IMAGENET1K_V1")
+        self.fp_model = resnet18(weights="IMAGENET1K_V1" if pretrained else None)
         old_conv = self.fp_model.conv1
         self.fp_model.conv1 = nn.Conv2d(1, old_conv.out_channels,
             kernel_size=old_conv.kernel_size, stride=old_conv.stride,
@@ -104,8 +109,67 @@ class MultimodalHashNet(nn.Module):
         logits = None if labels is None else self.margin_head(h, labels)
         return h, logits
 
-model = MultimodalHashNet(num_classes=1000, hash_bits=128).to(device)
-model.eval()
+# ---------------------------------------------------------------------------
+# Trained weights. Exported by training/biohash (export_checkpoint), format "biohash-v1".
+#   MODEL_PATH    local path of the checkpoint (default: models/model_backend.pth)
+#   MODEL_URL     optional https URL to download it from at start-up (e.g. a GitHub Release asset)
+#   MODEL_SHA256  optional; if set, the file must match it or the app refuses to load it
+# Without a checkpoint the app still runs, but with ImageNet backbones and a RANDOM hash
+# layer, and /api/health reports "weights": "untrained".
+# ---------------------------------------------------------------------------
+import hashlib
+import urllib.request
+
+MODEL_PATH = os.environ.get('MODEL_PATH', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models', 'model_backend.pth'))
+MODEL_URL = os.environ.get('MODEL_URL')
+MODEL_SHA256 = (os.environ.get('MODEL_SHA256') or '').strip().lower()
+DEFAULT_THRESHOLD = int(os.environ.get('HAMMING_THRESHOLD', 15))
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_model():
+    """Returns (model, info). Never silently serves different weights than the ones configured."""
+    if MODEL_URL and not os.path.exists(MODEL_PATH):
+        os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+        print(f' Downloading model weights from {MODEL_URL}')
+        tmp = MODEL_PATH + '.part'
+        urllib.request.urlretrieve(MODEL_URL, tmp)
+        os.replace(tmp, MODEL_PATH)
+    if os.path.exists(MODEL_PATH):
+        digest = _sha256(MODEL_PATH)
+        if MODEL_SHA256 and digest != MODEL_SHA256:
+            raise RuntimeError(f'Model checksum mismatch: expected {MODEL_SHA256}, got {digest}')
+        ck = torch.load(MODEL_PATH, map_location='cpu', weights_only=False)
+        if ck.get('format') != 'biohash-v1' or ck.get('modality', 'fused') != 'fused':
+            raise RuntimeError('Unsupported checkpoint: expected a fused biohash-v1 checkpoint')
+        m = MultimodalHashNet(num_classes=1, hash_bits=ck['hash_bits'], pretrained=False)
+        missing, unexpected = m.load_state_dict(ck['state_dict'], strict=False)
+        missing = [k for k in missing if not k.startswith('margin_head.')]
+        if missing or unexpected:
+            raise RuntimeError(f'Checkpoint does not match the model: missing={missing} unexpected={unexpected}')
+        info = {'weights': 'trained', 'sha256': digest, 'hash_bits': ck['hash_bits'],
+                'threshold': ck.get('threshold', DEFAULT_THRESHOLD),
+                'git_commit': (ck.get('environment') or {}).get('git_commit'),
+                'protocol': (ck.get('config') or {}).get('protocol')}
+        print(f' Loaded trained weights {digest[:12]} ({ck["hash_bits"]} bits)')
+    else:
+        pretrained = os.environ.get('PRETRAINED_BACKBONES', '1') != '0'
+        m = MultimodalHashNet(num_classes=1000, hash_bits=128, pretrained=pretrained)
+        info = {'weights': 'untrained', 'sha256': None, 'hash_bits': 128, 'threshold': DEFAULT_THRESHOLD}
+        print(' WARNING: no trained checkpoint found; serving an UNTRAINED hash layer')
+    return m.to(device).eval(), info
+
+
+model, MODEL_INFO = load_model()
+if 'HAMMING_THRESHOLD' in os.environ:
+    MODEL_INFO['threshold'] = DEFAULT_THRESHOLD
 
 face_transform = T.Compose([
     T.Resize((112, 112)),
@@ -157,7 +221,8 @@ def verify_token(token):
 
 @app.route('/api/health', methods=['GET'])
 def health_check():
-    return jsonify({'status': 'healthy', 'model_loaded': True, 'device': device})
+    return jsonify({'status': 'healthy', 'model_loaded': MODEL_INFO['weights'] == 'trained',
+                    'device': device, 'model': MODEL_INFO})
 
 @app.route('/api/register', methods=['POST'])
 def register():
@@ -210,7 +275,7 @@ def login():
             
             best_match = None
             min_distance = float('inf')
-            threshold = data.get('threshold', 15)
+            threshold = data.get('threshold', MODEL_INFO['threshold'])
             
             for user in User.query.filter_by(is_active=True).all():
                 if user.multimodal_hash:
@@ -264,7 +329,7 @@ def verify():
         input_hash = generate_hash(face_img, fp_img)
         stored_hash = string_to_hash(user.multimodal_hash)
         distance = hamming_distance(input_hash, stored_hash)
-        threshold = data.get('threshold', 15)
+        threshold = data.get('threshold', MODEL_INFO['threshold'])
         
         log = AuthenticationLog(user_id=user.id, success=(distance <= threshold),
                               hamming_distance=float(distance), auth_method='verification')

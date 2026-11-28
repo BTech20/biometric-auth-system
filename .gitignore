@@ -88,3 +88,6 @@ Thumbs.db
 # Sensitive files
 secrets.json
 credentials.json
+
+# The reproducible training notebook is tracked
+!notebooks/*.ipynb

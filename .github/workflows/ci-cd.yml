@@ -1,0 +1,120 @@
+# CI/CD for the biometric authentication system.
+#
+# On every push and pull request: backend API tests, training-code tests, frontend build,
+# and Docker builds of both services. Deployment to Railway happens only from main and only
+# after all of these pass. Two ways to deploy (see docs/CI_CD_AND_TRAINING.md):
+#   A) Recommended: keep Railway's GitHub auto-deploy and turn on "Wait for CI" in each
+#      Railway service's settings. No token is needed and the deploy job below stays off.
+#   B) Deploy from this workflow with the Railway CLI: add the repository secret RAILWAY_TOKEN
+#      (a Railway *project* token) and the repository variables RAILWAY_BACKEND_SERVICE and
+#      RAILWAY_FRONTEND_SERVICE, and turn off Railway's own auto-deploy to avoid double deploys.
+name: CI/CD
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    # Python 3.9 is no longer offered by setup-python on current Ubuntu runners, so the tests run
+    # inside the same base image as backend/Dockerfile.
+    container: python:3.9-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install (CPU torch, same versions as the image)
+        run: |
+          pip install torch==2.1.0+cpu torchvision==0.16.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install -r backend/requirements-dev.txt
+      - name: API tests
+        working-directory: backend
+        env:
+          PRETRAINED_BACKBONES: "0"
+        run: python -m pytest -q tests
+
+  training-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+      - name: Install
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r training/requirements.txt pytest
+      - name: Smoke test on synthetic data (splits, metrics, CIs, resume, checkpoint export)
+        working-directory: training
+        run: python -m pytest -q tests
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"   # same as frontend/Dockerfile
+      - name: Install and build
+        working-directory: frontend
+        env:
+          CI: "false"          # react-scripts would otherwise fail the build on lint warnings
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-build]
+    strategy:
+      matrix:
+        service: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build ${{ matrix.service }} image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service }}
+          file: ${{ matrix.service }}/Dockerfile
+          push: false
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    # Option B only. Skipped unless the RAILWAY_BACKEND_SERVICE variable is set.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RAILWAY_BACKEND_SERVICE != ''
+    needs: [backend-test, training-test, frontend-build, docker-build]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Railway CLI
+        run: npm install -g @railway/cli@5
+      - name: Deploy backend
+        run: railway up backend --path-as-root --service "${{ vars.RAILWAY_BACKEND_SERVICE }}" --ci -m "${{ github.sha }}"
+      - name: Deploy frontend
+        if: vars.RAILWAY_FRONTEND_SERVICE != ''
+        run: railway up frontend --path-as-root --service "${{ vars.RAILWAY_FRONTEND_SERVICE }}" --ci -m "${{ github.sha }}"
+      - name: Check the live backend
+        if: vars.BACKEND_HEALTH_URL != ''
+        run: |
+          for i in $(seq 1 30); do
+            body=$(curl -fsS "${{ vars.BACKEND_HEALTH_URL }}") && break
+            sleep 10
+          done
+          echo "$body"
+          echo "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("model_loaded") else 1)' \
+            || echo "::warning::Backend is up but is serving UNTRAINED weights (set MODEL_URL / MODEL_SHA256 on Railway)"
