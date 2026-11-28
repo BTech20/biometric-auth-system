@@ -1,0 +1,7 @@
+# Training / evaluation (Colab already ships torch + torchvision; these are the extras)
+numpy
+scipy
+scikit-learn
+pandas
+matplotlib
+Pillow
